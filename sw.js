@@ -1,7 +1,7 @@
 // Offline support: precache the app shell, then serve from cache while refreshing in the background
 // (stale-while-revalidate). A deploy reaches the phone on the next launch after it is fetched.
 // Bump VERSION when the list of files changes.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = `little-things-${VERSION}`;
 const ASSETS = [
   './',
@@ -9,6 +9,7 @@ const ASSETS = [
   './styles.css',
   './app.js',
   './db.js',
+  './sync.js',
   './manifest.webmanifest',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',

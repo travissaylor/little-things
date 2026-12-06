@@ -29,7 +29,7 @@ The default items match the notebook: daily Movement, Supplements, Calendar, Pla
 
 ## Data model
 
-Everything is stored in IndexedDB (database `little-things`) on the device:
+Everything is stored in IndexedDB (database `little-things`) on the device, and optionally synced to GitHub (see below):
 
 | Store | Key | Record |
 |---|---|---|
@@ -54,7 +54,23 @@ From **Settings**. On iPhone each button opens the share sheet; choose **Save to
 - **Back up (JSON)**: one file with the same tidy rows (`daily`, `weekly`, `notes`) plus `raw` copies of all stores (`items`, `marks`, `notes`, `events`).
 - **Restore from JSON**: merges a backup into the device. Records are matched by id or key and the newer `updatedAt` wins, so restoring twice, or restoring an older file, never loses newer data.
 
-The Week page reminds you to back up when the last backup is more than 14 days old.
+Without sync, the Week page reminds you to back up when the last backup is more than 14 days old.
+
+## Sync to a private GitHub repo
+
+Optional, set up once per device under **Settings → Sync**. The app keeps one file, `little-things.json`, in a private repo (default `travissaylor/little-things-data`). The file has the same `raw` format as a JSON backup.
+
+A sync pulls the file, merges it with the same newest-`updatedAt`-wins rule as restore, and pushes only if this device has something the file lacks. It runs on open, when the app comes back to the foreground, when the network returns, 8 seconds after a change, and when you leave the app. If two devices write at once, GitHub rejects the stale write and the app pulls, merges and retries.
+
+To set it up, create a **fine-grained personal access token** at <https://github.com/settings/personal-access-tokens/new>:
+
+- **Repository access**: Only select repositories → `little-things-data`.
+- **Permissions**: Repository permissions → **Contents: Read and write**.
+- **Expiration**: as long as you like. When it expires, sync shows an error on the Week page; paste a new token.
+
+Paste it into **Settings → Sync** and tap **Connect**. The token is stored only in the app's storage on that device and sent only to `api.github.com`. The app refuses public repos.
+
+If iOS clears the app's storage, open the app, paste the token again, and sync brings everything back. The default items have fixed ids, so a re-seeded device merges with its old data instead of duplicating items.
 
 ## Development
 
@@ -64,4 +80,4 @@ No build step. Serve the folder over HTTP and open it:
 python -m http.server 8000
 ```
 
-Files: `index.html`, `styles.css`, `app.js` (UI and logic), `db.js` (IndexedDB), `sw.js` (offline cache), `manifest.webmanifest`, `icons/`. The service worker serves cached files first and refreshes them in the background, so a deploy shows up on the second launch. Bump `VERSION` in `sw.js` when the file list changes.
+Files: `index.html`, `styles.css`, `app.js` (UI and logic), `db.js` (IndexedDB), `sync.js` (GitHub sync), `sw.js` (offline cache), `manifest.webmanifest`, `icons/`. The service worker serves cached files first and refreshes them in the background, so a deploy shows up on the second launch. Bump `VERSION` in `sw.js` when the file list changes.

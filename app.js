@@ -1,4 +1,5 @@
 import { getAll, write } from './db.js';
+import { checkRepo, pull, push, SYNC_FILE } from './sync.js';
 
 // ---------- dates (all local, ISO yyyy-mm-dd strings; weeks start Monday) ----------
 const pad = (n) => String(n).padStart(2, '0');
@@ -97,6 +98,7 @@ async function toggle(kind, period, itemId) {
   const mark = { key, kind, period, itemId, done, checkedAt: done ? ts : null, updatedAt: ts };
   S.marks.set(key, mark);
   await write({ marks: [mark], events: [{ id: uid(), ts, type: 'mark', kind, period, itemId, done }] });
+  scheduleSync();
   return done;
 }
 
@@ -108,12 +110,14 @@ async function saveNote(date, text) {
   const note = { date, text, updatedAt: ts };
   S.notes.set(date, note);
   await write({ notes: [note], events: [{ id: uid(), ts, type: 'note', date, text }] });
+  scheduleSync();
 }
 
 async function saveItems(items) {
   const ts = now();
   items.forEach((i) => { i.updatedAt = ts; S.items.set(i.id, i); });
   await write({ items, events: items.map((i) => ({ id: uid(), ts, type: 'item', item: { ...i } })) });
+  scheduleSync();
 }
 
 async function move(id, dir) {
@@ -154,7 +158,10 @@ function relWeek(w, cur) {
 function backupNag() {
   const last = S.meta.lastBackupAt;
   const anyData = [...S.marks.values()].some((m) => m.done) || S.notes.size;
-  if (!anyData || S.meta.sync?.enabled) return '';
+  if (S.meta.sync?.enabled) {
+    return S.meta.sync.lastError ? `<button class="nag" data-view="settings">Sync problem: ${esc(S.meta.sync.lastError)} · <u>Settings</u></button>` : '';
+  }
+  if (!anyData) return '';
   const days = last ? Math.floor((Date.now() - new Date(last)) / 864e5) : null;
   if (days !== null && days < 14) return '';
   // No backup yet: give it a week of use before nagging.
@@ -297,10 +304,11 @@ function renderSettings() {
     <header class="pagehead"><h1>Settings</h1></header>
     ${itemSection('daily', 'Daily items')}
     ${itemSection('weekly', 'Weekly items')}
+    ${syncCard()}
     <section class="card">
       <h2>Backup &amp; export</h2>
-      <p class="hint">Data lives only on this device. ${last ? `Last backup: ${new Date(last).toLocaleString()}.` : 'Not backed up yet.'}
-        Save a backup to Files / iCloud Drive now and then.</p>
+      <p class="hint">${S.meta.sync?.enabled ? 'Sync keeps a copy on GitHub; a file backup is an extra copy.' : 'Data lives only on this device. Save a backup to Files / iCloud Drive now and then.'}
+        ${last ? `Last file backup: ${new Date(last).toLocaleString()}.` : ''}</p>
       <div class="btns">
         <button class="btn primary" data-act="backup">Back up (JSON)</button>
         <button class="btn" data-act="csv-checks">Checks CSV</button>
@@ -426,12 +434,16 @@ async function buildBackup() {
     schema: 1,
     exported_at: now(),
     daily, weekly, notes: noteRows(),
-    raw: {
-      items: [...S.items.values()],
-      marks: [...S.marks.values()],
-      notes: [...S.notes.values()],
-      events: (await getAll('events')).sort((a, b) => a.ts.localeCompare(b.ts)),
-    },
+    raw: await rawSnapshot(),
+  };
+}
+
+async function rawSnapshot() {
+  return {
+    items: [...S.items.values()],
+    marks: [...S.marks.values()],
+    notes: [...S.notes.values()],
+    events: (await getAll('events')).sort((a, b) => a.ts.localeCompare(b.ts)),
   };
 }
 
@@ -477,9 +489,20 @@ async function mergeBackup(data) {
   for (const i of raw.items || []) if (i?.id && i.kind && newer(i, S.items.get(i.id))) { S.items.set(i.id, i); ch.items.push(i); }
   for (const m of raw.marks || []) if (m?.key && newer(m, S.marks.get(m.key))) { S.marks.set(m.key, m); ch.marks.push(m); }
   for (const n of raw.notes || []) if (n?.date && newer(n, S.notes.get(n.date))) { S.notes.set(n.date, n); ch.notes.push(n); }
-  ch.events = (raw.events || []).filter((e) => e?.id);
+  const known = new Set((await getAll('events')).map((e) => e.id));
+  ch.events = (raw.events || []).filter((e) => e?.id && !known.has(e.id));
   await write(ch);
   return ch.items.length + ch.marks.length + ch.notes.length;
+}
+
+// True when local data has anything the remote copy lacks (so it needs a push).
+function localAhead(local, remote) {
+  for (const [store, k] of [['items', 'id'], ['marks', 'key'], ['notes', 'date']]) {
+    const theirs = new Map((remote?.[store] || []).map((r) => [r[k], r]));
+    if (local[store].some((r) => newer(r, theirs.get(r[k])))) return true;
+  }
+  const ids = new Set((remote?.events || []).map((e) => e.id));
+  return local.events.some((e) => !ids.has(e.id));
 }
 
 async function restore(input) {
@@ -490,9 +513,113 @@ async function restore(input) {
     const n = await mergeBackup(JSON.parse(await file.text()));
     toast(n ? `Restored ${n} record${n === 1 ? '' : 's'}` : 'Nothing new in that backup');
     render();
+    scheduleSync(0);
   } catch (e) {
     toast(e.message || 'Could not read that file');
   }
+}
+
+// ---------- sync (private GitHub repo) ----------
+// Pull the remote file, merge it (newer updatedAt wins), then push if this device has anything the file lacks.
+let syncing = null, syncAgain = false, syncTimer = null;
+
+function scheduleSync(delay = 8000) {
+  if (!S.meta.sync?.enabled) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(runSync, delay);
+}
+
+async function updateSync(patch) {
+  if (S.meta.sync?.enabled) await setMeta('sync', { ...S.meta.sync, ...patch });
+}
+
+function runSync() {
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  const cfg = S.meta.sync;
+  if (!cfg?.enabled) return Promise.resolve();
+  if (syncing) { syncAgain = true; return syncing; }
+  syncing = (async () => {
+    let changed = 0;
+    try {
+      let done = false;
+      for (let attempt = 0; attempt < 3 && !done; attempt++) {
+        const { data, sha } = await pull(cfg);
+        if (data) changed += await mergeBackup(data);
+        const local = await rawSnapshot();
+        if (data && !localAhead(local, data.raw)) { done = true; break; }
+        const res = await push(cfg, { app: 'little-things', schema: 1, exported_at: now(), raw: local }, sha);
+        done = !res.conflict;
+      }
+      if (!done) throw new Error('GitHub kept reporting a conflict; will retry.');
+      await updateSync({ lastSyncAt: now(), lastError: null });
+    } catch (e) {
+      await updateSync({ lastError: e.message || String(e) });
+    } finally {
+      syncing = null;
+      if (changed && S.view !== 'settings') render();
+      refreshSyncCard();
+      if (syncAgain) { syncAgain = false; scheduleSync(1000); }
+    }
+  })();
+  return syncing;
+}
+
+function ago(iso) {
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+function syncCard() {
+  const cfg = S.meta.sync;
+  if (cfg?.enabled) {
+    return `<section class="card" id="sync-card">
+      <h2>Sync</h2>
+      <p class="hint">Syncing with <b>${esc(cfg.repo)}</b> (${SYNC_FILE}).<br>
+        ${syncing ? 'Syncing…' : cfg.lastSyncAt ? `Last synced ${ago(cfg.lastSyncAt)}.` : 'Not synced yet.'}
+        ${cfg.lastError ? `<br><span class="err">${esc(cfg.lastError)}</span>` : ''}</p>
+      <div class="btns">
+        <button class="btn" data-act="sync-now">Sync now</button>
+        <button class="btn subtle" data-act="sync-off">Disconnect</button>
+      </div>
+    </section>`;
+  }
+  return `<section class="card" id="sync-card">
+    <h2>Sync</h2>
+    <p class="hint">Keep a copy in a private GitHub repo and merge changes from your other devices.</p>
+    <form id="sync-form" class="fields">
+      <label>Private repo <input name="repo" value="${esc(cfg?.repo || 'travissaylor/little-things-data')}" autocapitalize="off" autocorrect="off" spellcheck="false" required></label>
+      <label>Fine-grained token <input name="token" type="password" autocomplete="off" placeholder="github_pat_…" required>
+        <small>Repository access: only this repo. Permissions: Contents read and write. Stored on this device only.</small></label>
+      <button class="btn primary">Connect</button>
+    </form>
+  </section>`;
+}
+
+function refreshSyncCard() {
+  const el = $('#sync-card');
+  if (el && !el.contains(document.activeElement)) el.outerHTML = syncCard();
+  if (S.view === 'week') { const nag = $('.nag'); const html = backupNag(); if (nag) nag.outerHTML = html || ''; }
+}
+
+async function connectSync(form) {
+  const cfg = { enabled: true, repo: form.repo.value.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/$/, ''), token: form.token.value.trim() };
+  const btn = form.querySelector('button');
+  btn.disabled = true; btn.textContent = 'Connecting…';
+  try {
+    await checkRepo(cfg);
+  } catch (e) {
+    toast(e.message);
+    btn.disabled = false; btn.textContent = 'Connect';
+    return;
+  }
+  await setMeta('sync', cfg);
+  render();
+  await runSync();
+  toast(S.meta.sync?.lastError ? 'Connected, but sync failed' : 'Synced');
 }
 
 let toastTimer;
@@ -525,6 +652,13 @@ document.addEventListener('click', async (e) => {
   else if (act === 'csv-checks') await exportChecks();
   else if (act === 'csv-notes') await exportNotes();
   else if (act === 'stats-all') { S.statsAll = !S.statsAll; render(); }
+  else if (act === 'sync-now') { const p = runSync(); refreshSyncCard(); await p; toast(S.meta.sync?.lastError ? 'Sync failed' : 'Synced'); }
+  else if (act === 'sync-off') {
+    if (confirm('Stop syncing on this device? Local data stays; the token is removed.')) { await setMeta('sync', null); render(); }
+  }
+});
+document.addEventListener('submit', (e) => {
+  if (e.target.id === 'sync-form') { e.preventDefault(); connectSync(e.target); }
 });
 document.addEventListener('change', (e) => { if (e.target.dataset.act === 'restore') restore(e.target); });
 
@@ -540,7 +674,10 @@ view.addEventListener('touchend', (e) => {
 
 // When the app comes back after midnight, move "today" (and this week) forward.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible' || S.shownToday === today()) return;
+  // Leaving the app: flush a pending sync now. Returning: pick up changes from other devices.
+  if (document.visibilityState === 'hidden') { if (syncTimer) runSync(); return; }
+  runSync();
+  if (S.shownToday === today()) return;
   if (S.week === mondayOf(S.shownToday)) S.week = mondayOf(today());
   render();
 });
@@ -556,7 +693,9 @@ document.addEventListener('visibilitychange', () => {
   render();
   navigator.storage?.persist?.().catch(() => {});
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  runSync();
+  addEventListener('online', () => runSync());
 })();
 
 // Exposed for debugging / tests.
-window.LT = { S, buildBackup, mergeBackup, tidyRows };
+window.LT = { S, buildBackup, mergeBackup, tidyRows, runSync };
