@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Little Things</title>
+  <meta name="description" content="Daily and weekly habit tracker, notebook style.">
+  <meta name="theme-color" content="#f7f5ee" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121614" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Little Things">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main id="view"></main>
+
+  <nav class="tabbar" aria-label="Sections">
+    <button data-view="week">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+      Week
+    </button>
+    <button data-view="stats">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V12M12 20V5M19 20v-9"/></svg>
+      History
+    </button>
+    <button data-view="settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+      Settings
+    </button>
+  </nav>
+
+  <dialog id="note-dlg">
+    <form method="dialog">
+      <h2>Note</h2>
+      <textarea name="text" rows="3" maxlength="500" placeholder="e.g. Haircut"></textarea>
+      <div class="dlg-btns">
+        <button value="clear" class="btn subtle">Clear</button>
+        <span></span>
+        <button value="cancel" class="btn">Cancel</button>
+        <button value="save" class="btn primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="item-dlg">
+    <form method="dialog">
+      <h2>Item</h2>
+      <div class="fields">
+        <label>Label <input name="label" maxlength="3" required autocomplete="off" autocapitalize="characters" placeholder="M"></label>
+        <label>Name <input name="fullname" maxlength="40" required autocomplete="off" placeholder="Movement"></label>
+        <label>First week <input name="firstWeek" type="date"></label>
+        <label>Last week <input name="lastWeek" type="date"><small>Leave empty while you're still tracking it.</small></label>
+      </div>
+      <div class="dlg-btns">
+        <button value="delete" class="btn danger" formnovalidate>Delete</button>
+        <button value="retire" class="btn subtle" formnovalidate>Retire</button>
+        <button value="restore" class="btn subtle" formnovalidate>Restore</button>
+        <span></span>
+        <button value="cancel" class="btn" formnovalidate>Cancel</button>
+        <button value="save" class="btn primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
